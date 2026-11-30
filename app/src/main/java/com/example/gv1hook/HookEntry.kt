@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
 import android.util.Log
+import dalvik.system.BaseDexClassLoader
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -51,8 +52,22 @@ class HookEntry : IXposedHookLoadPackage {
 
         log("Hooking $TARGET_PKG (process=${lpparam.processName})")
 
-        lpparam.classLoader?.let { tryHookClassLoader(it, "lpparam.classLoader") }
-        Thread.currentThread().contextClassLoader?.let { tryHookClassLoader(it, "Thread.contextClassLoader") }
+        lpparam.classLoader?.let { inspectChain(it, "lpparam.classLoader") }
+        Thread.currentThread().contextClassLoader?.let { inspectChain(it, "Thread.contextClassLoader") }
+
+        runCatching {
+            XposedBridge.hookAllConstructors(
+                BaseDexClassLoader::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        runCatching {
+                            val created = param.thisObject as? ClassLoader ?: return
+                            inspectChain(created, "new BaseDexClassLoader")
+                        }
+                    }
+                }
+            )
+        }.onFailure { log("BaseDexClassLoader ctor hook err: $it") }
 
         runCatching {
             XposedHelpers.findAndHookMethod(
@@ -63,16 +78,33 @@ class HookEntry : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         runCatching {
                             val ctx = param.args.firstOrNull() as? Context ?: return
+                            log("Application.attach fired for ctx=${ctx.javaClass.name} pkg=${ctx.packageName}")
                             ensureTokenInPrefs(ctx)
-                            ctx.classLoader?.let { tryHookClassLoader(it, "Application.attach.classLoader") }
+                            ctx.classLoader?.let { inspectChain(it, "Application.attach.classLoader") }
                             Thread.currentThread().contextClassLoader?.let {
-                                tryHookClassLoader(it, "Application.attach.threadCL")
+                                inspectChain(it, "Application.attach.threadCL")
                             }
                         }
                     }
                 }
             )
         }.onFailure { log("Application.attach hook err: $it") }
+    }
+
+    private fun inspectChain(startCl: ClassLoader, source: String) {
+        var cur: ClassLoader? = startCl
+        var depth = 0
+        while (cur != null && depth < 6) {
+            tryHookClassLoader(cur, "$source[depth=$depth]")
+            cur = cur.parent
+            depth++
+        }
+    }
+
+    private fun safeFindClass(name: String, cl: ClassLoader): Class<*>? {
+        val viaXposed = XposedHelpers.findClassIfExists(name, cl)
+        if (viaXposed != null) return viaXposed
+        return runCatching { Class.forName(name, false, cl) }.getOrNull()
     }
 
     private fun tryHookClassLoader(cl: ClassLoader, source: String) {
@@ -89,9 +121,9 @@ class HookEntry : IXposedHookLoadPackage {
 
     private fun findNativeClass(cl: ClassLoader): Class<*>? {
         for (name in NATIVE_CANDIDATES) {
-            val found = XposedHelpers.findClassIfExists(name, cl)
+            val found = safeFindClass(name, cl)
             if (found != null) {
-                log("Resolved Native class as '$name'")
+                log("Resolved Native class as '${found.name}'")
                 return found
             }
         }
@@ -101,16 +133,19 @@ class HookEntry : IXposedHookLoadPackage {
     private fun hookNativeMethods(cl: ClassLoader) {
         val nativeCls = findNativeClass(cl)
         if (nativeCls == null) {
-            log("Native class not found in ${cl.javaClass.name}")
+            log("Native class not found in ${cl.javaClass.name} @${System.identityHashCode(cl)}")
             return
         }
 
         XposedBridge.hookAllMethods(nativeCls, "c", object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 runCatching {
+                    val argsDesc = param.args?.joinToString { shorten(it?.toString() ?: "null") } ?: ""
+                    val orig = param.result
                     if (param.args.size == 4 && param.result is Int) {
                         param.result = 0
                     }
+                    log("Native.c args=[$argsDesc] orig=$orig -> res=${param.result}")
                 }
             }
         })
@@ -118,29 +153,33 @@ class HookEntry : IXposedHookLoadPackage {
     }
 
     private fun hookLicenseCheckers(cl: ClassLoader) {
-        val qiCls = XposedHelpers.findClassIfExists("QI", cl)
+        val qiCls = safeFindClass("QI", cl)
         if (qiCls == null) {
-            log("QI class not found in ${cl.javaClass.name}")
+            log("QI class not found in ${cl.javaClass.name} @${System.identityHashCode(cl)}")
             return
         }
 
         XposedBridge.hookAllMethods(qiCls, "D3", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 runCatching {
+                    val a1 = if (param.args.size >= 2) param.args[1]?.toString() else null
                     if (param.args.size >= 2 && param.args[1] is String) {
                         val cur = param.args[1] as String
                         if (cur.isBlank() || !cur.startsWith("GV1.")) {
                             param.args[1] = PERPETUAL_TOKEN
                         }
                     }
+                    log("QI.D3 before arg0=${shorten(param.args.getOrNull(0)?.toString() ?: "null")} arg1=${shorten(a1 ?: "null")} -> ${shorten(param.args.getOrNull(1)?.toString() ?: "null")}")
                 }
             }
 
             override fun afterHookedMethod(param: MethodHookParam) {
                 runCatching {
+                    val orig = param.result
                     if (param.result is Int) {
                         param.result = 0
                     }
+                    log("QI.D3 after orig=$orig -> res=${param.result}")
                 }
             }
         })
@@ -152,14 +191,17 @@ class HookEntry : IXposedHookLoadPackage {
                     if (ctx != null) {
                         ensureTokenInPrefs(ctx)
                     }
+                    log("QI.H2 before ctx=${ctx?.packageName ?: param.args.firstOrNull()?.javaClass?.name}")
                 }
             }
 
             override fun afterHookedMethod(param: MethodHookParam) {
                 runCatching {
+                    val orig = param.result
                     if (param.result is Boolean) {
                         param.result = true
                     }
+                    log("QI.H2 after orig=$orig -> res=${param.result}")
                 }
             }
         })
@@ -167,7 +209,7 @@ class HookEntry : IXposedHookLoadPackage {
     }
 
     private fun hookPrefsAndBoundId(cl: ClassLoader) {
-        val spImplCls = XposedHelpers.findClassIfExists("android.app.SharedPreferencesImpl", cl) ?: return
+        val spImplCls = safeFindClass("android.app.SharedPreferencesImpl", cl) ?: return
 
         XposedHelpers.findAndHookMethod(
             spImplCls,
@@ -178,11 +220,12 @@ class HookEntry : IXposedHookLoadPackage {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     runCatching {
                         val key = param.args.firstOrNull() as? String ?: return
-                        if (key == "license_token") {
+                        if (key == "license_token" || key == "license_bound_id" || key.contains("license", ignoreCase = true)) {
                             val current = param.result as? String
-                            if (current.isNullOrBlank() || !current.startsWith("GV1.")) {
+                            if (key == "license_token" && (current.isNullOrBlank() || !current.startsWith("GV1."))) {
                                 param.result = PERPETUAL_TOKEN
                             }
+                            log("SP.getString key=$key orig=${shorten(current ?: "null")} -> res=${shorten(param.result?.toString() ?: "null")}")
                         }
                     }
                 }
@@ -191,7 +234,7 @@ class HookEntry : IXposedHookLoadPackage {
     }
 
     private fun inspectAndHookXa3(cl: ClassLoader) {
-        val xa3Cls = XposedHelpers.findClassIfExists("Xa3", cl) ?: return
+        val xa3Cls = safeFindClass("Xa3", cl) ?: return
         val methodsK = xa3Cls.declaredMethods.filter { it.name == "K" }
         if (methodsK.isEmpty()) return
 
@@ -235,6 +278,7 @@ class HookEntry : IXposedHookLoadPackage {
                             prefs.edit().putString("license_token", PERPETUAL_TOKEN).apply()
                         }
                     }
+                    log("Xa3.K after devId=${shorten(devId ?: "null")} token=${shorten(prefs.getString("license_token", "null") ?: "null")}")
                 }
             }
         })
