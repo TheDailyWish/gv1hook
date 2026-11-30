@@ -1,4 +1,4 @@
-﻿package com.example.gv1hook
+package com.example.gv1hook
 
 import android.content.Context
 import android.content.SharedPreferences
@@ -46,11 +46,16 @@ class HookEntry : IXposedHookLoadPackage {
 
     private fun hookNativeMethods(cl: ClassLoader) {
         val nativeCls = XposedHelpers.findClassIfExists("dev.jing.dispatchkit.util.Native", cl)
-            ?: return
+        if (nativeCls == null) {
+            log("Native class not found")
+            return
+        }
+        log("Native class found, hooking 'c'")
 
         XposedBridge.hookAllMethods(nativeCls, "c", object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 if (param.args.size == 4 && param.result is Int) {
+                    log("Native.c intercepted (was=${param.result}), forcing 0")
                     param.result = 0
                 }
             }
@@ -58,7 +63,12 @@ class HookEntry : IXposedHookLoadPackage {
     }
 
     private fun hookLicenseCheckers(cl: ClassLoader) {
-        val qiCls = XposedHelpers.findClassIfExists("QI", cl) ?: return
+        val qiCls = XposedHelpers.findClassIfExists("QI", cl)
+        if (qiCls == null) {
+            log("QI class not found")
+            return
+        }
+        log("QI class found, hooking D3 & H2")
 
         XposedBridge.hookAllMethods(qiCls, "D3", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
@@ -72,6 +82,7 @@ class HookEntry : IXposedHookLoadPackage {
 
             override fun afterHookedMethod(param: MethodHookParam) {
                 if (param.args.size == 3 && param.result is Int) {
+                    log("QI.D3 intercepted (was=${param.result}), forcing 0")
                     param.result = 0
                 }
             }
@@ -87,6 +98,7 @@ class HookEntry : IXposedHookLoadPackage {
 
             override fun afterHookedMethod(param: MethodHookParam) {
                 if (param.args.size == 2 && param.result is Boolean) {
+                    log("QI.H2 intercepted (was=${param.result}), forcing true")
                     param.result = true
                 }
             }
@@ -106,6 +118,7 @@ class HookEntry : IXposedHookLoadPackage {
                     if (key == "license_token") {
                         val current = param.result as? String
                         if (current.isNullOrBlank() || !current.startsWith("GV1.")) {
+                            log("Prefs getString(license_token) replaced with perpetual token")
                             param.result = PERPETUAL_TOKEN
                         }
                     }
@@ -135,6 +148,7 @@ class HookEntry : IXposedHookLoadPackage {
                             prefs.edit().putString("license_token", PERPETUAL_TOKEN).apply()
                         }
                     }
+                    log("Xa3.K synced (devId=${devId != null})")
                 }
             })
         }
