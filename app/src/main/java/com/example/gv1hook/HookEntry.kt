@@ -1,7 +1,6 @@
-package com.example.gv1hook
+﻿package com.example.gv1hook
 
 import android.content.Context
-import android.content.SharedPreferences
 import android.util.Base64
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -37,29 +36,8 @@ class HookEntry : IXposedHookLoadPackage {
         if (lpparam.packageName != TARGET_PKG) return
 
         val cl = lpparam.classLoader
-        log("Hooking $TARGET_PKG")
-
-        hookNativeMethods(cl)
+        log("Hooking $TARGET_PKG (minimal QI mode)")
         hookLicenseCheckers(cl)
-        hookPrefsAndBoundId(cl)
-    }
-
-    private fun hookNativeMethods(cl: ClassLoader) {
-        val nativeCls = XposedHelpers.findClassIfExists("dev.jing.dispatchkit.util.Native", cl)
-        if (nativeCls == null) {
-            log("Native class not found")
-            return
-        }
-        log("Native class found, hooking 'c'")
-
-        XposedBridge.hookAllMethods(nativeCls, "c", object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                if (param.args.size == 4 && param.result is Int) {
-                    log("Native.c intercepted (was=${param.result}), forcing 0")
-                    param.result = 0
-                }
-            }
-        })
     }
 
     private fun hookLicenseCheckers(cl: ClassLoader) {
@@ -103,55 +81,6 @@ class HookEntry : IXposedHookLoadPackage {
                 }
             }
         })
-    }
-
-    private fun hookPrefsAndBoundId(cl: ClassLoader) {
-        XposedHelpers.findAndHookMethod(
-            "android.app.SharedPreferencesImpl",
-            cl,
-            "getString",
-            String::class.java,
-            String::class.java,
-            object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val key = param.args[0] as? String ?: return
-                    if (key == "license_token") {
-                        val current = param.result as? String
-                        if (current.isNullOrBlank() || !current.startsWith("GV1.")) {
-                            log("Prefs getString(license_token) replaced with perpetual token")
-                            param.result = PERPETUAL_TOKEN
-                        }
-                    }
-                }
-            }
-        )
-
-        val xa3Cls = XposedHelpers.findClassIfExists("Xa3", cl)
-        val nativeCls = XposedHelpers.findClassIfExists("dev.jing.dispatchkit.util.Native", cl)
-        if (xa3Cls != null && nativeCls != null) {
-            XposedBridge.hookAllMethods(xa3Cls, "K", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val prefs = param.args.firstOrNull() as? SharedPreferences ?: return
-                    val devId = runCatching {
-                        XposedHelpers.callStaticMethod(nativeCls, "o") as? String
-                    }.getOrNull()
-
-                    if (!devId.isNullOrEmpty()) {
-                        runCatching {
-                            XposedHelpers.setStaticObjectField(xa3Cls, "J", devId)
-                            prefs.edit().putString("license_bound_id", devId).apply()
-                        }
-                    }
-                    if (prefs.getString("license_token", null).isNullOrEmpty()) {
-                        runCatching {
-                            XposedHelpers.setStaticObjectField(xa3Cls, "M", PERPETUAL_TOKEN)
-                            prefs.edit().putString("license_token", PERPETUAL_TOKEN).apply()
-                        }
-                    }
-                    log("Xa3.K synced (devId=${devId != null})")
-                }
-            })
-        }
     }
 
     private fun ensureTokenInPrefs(context: Context) {
