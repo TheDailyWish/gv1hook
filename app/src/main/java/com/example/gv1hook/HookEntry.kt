@@ -1,5 +1,6 @@
 ﻿package com.example.gv1hook
 
+import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
@@ -12,12 +13,22 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Collections
+import java.util.WeakHashMap
 
 class HookEntry : IXposedHookLoadPackage {
 
     companion object {
         private const val TARGET_PKG = "com.logistics.rider.glovo"
         private const val TAG = "[GV1Hook]"
+
+        private val hookedLoaders: MutableSet<ClassLoader> =
+            Collections.newSetFromMap(WeakHashMap())
+
+        private val NATIVE_CANDIDATES = listOf(
+            "dev.jing.dispatchkit.util.Native",
+            "Native"
+        )
 
         private val PERPETUAL_TOKEN: String by lazy {
             val buf = ByteBuffer.allocate(19).order(ByteOrder.BIG_ENDIAN)
@@ -38,12 +49,37 @@ class HookEntry : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != TARGET_PKG) return
 
-        val cl = lpparam.classLoader ?: run {
-            log("ClassLoader is null for $TARGET_PKG")
-            return
-        }
-
         log("Hooking $TARGET_PKG (process=${lpparam.processName})")
+
+        lpparam.classLoader?.let { tryHookClassLoader(it, "lpparam.classLoader") }
+        Thread.currentThread().contextClassLoader?.let { tryHookClassLoader(it, "Thread.contextClassLoader") }
+
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                Application::class.java,
+                "attach",
+                Context::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        runCatching {
+                            val ctx = param.args.firstOrNull() as? Context ?: return
+                            ensureTokenInPrefs(ctx)
+                            ctx.classLoader?.let { tryHookClassLoader(it, "Application.attach.classLoader") }
+                            Thread.currentThread().contextClassLoader?.let {
+                                tryHookClassLoader(it, "Application.attach.threadCL")
+                            }
+                        }
+                    }
+                }
+            )
+        }.onFailure { log("Application.attach hook err: $it") }
+    }
+
+    private fun tryHookClassLoader(cl: ClassLoader, source: String) {
+        synchronized(hookedLoaders) {
+            if (!hookedLoaders.add(cl)) return
+        }
+        log("Inspecting ClassLoader ($source): ${cl.javaClass.name} @${System.identityHashCode(cl)}")
 
         runCatching { hookNativeMethods(cl) }.onFailure { log("hookNativeMethods err: $it") }
         runCatching { hookLicenseCheckers(cl) }.onFailure { log("hookLicenseCheckers err: $it") }
@@ -51,10 +87,21 @@ class HookEntry : IXposedHookLoadPackage {
         runCatching { inspectAndHookXa3(cl) }.onFailure { log("inspectAndHookXa3 err: $it") }
     }
 
+    private fun findNativeClass(cl: ClassLoader): Class<*>? {
+        for (name in NATIVE_CANDIDATES) {
+            val found = XposedHelpers.findClassIfExists(name, cl)
+            if (found != null) {
+                log("Resolved Native class as '$name'")
+                return found
+            }
+        }
+        return null
+    }
+
     private fun hookNativeMethods(cl: ClassLoader) {
-        val nativeCls = XposedHelpers.findClassIfExists("dev.jing.dispatchkit.util.Native", cl)
+        val nativeCls = findNativeClass(cl)
         if (nativeCls == null) {
-            log("Native class not found")
+            log("Native class not found in ${cl.javaClass.name}")
             return
         }
 
@@ -67,13 +114,13 @@ class HookEntry : IXposedHookLoadPackage {
                 }
             }
         })
-        log("Hooked Native.c")
+        log("Hooked ${nativeCls.name}.c")
     }
 
     private fun hookLicenseCheckers(cl: ClassLoader) {
         val qiCls = XposedHelpers.findClassIfExists("QI", cl)
         if (qiCls == null) {
-            log("QI class not found")
+            log("QI class not found in ${cl.javaClass.name}")
             return
         }
 
@@ -159,7 +206,7 @@ class HookEntry : IXposedHookLoadPackage {
             }
         log("Xa3 found: K_count=${methodsK.size}, static_JM=[$fieldsJM]")
 
-        val nativeCls = XposedHelpers.findClassIfExists("dev.jing.dispatchkit.util.Native", cl)
+        val nativeCls = findNativeClass(cl)
         XposedBridge.hookAllMethods(xa3Cls, "K", object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 runCatching {
