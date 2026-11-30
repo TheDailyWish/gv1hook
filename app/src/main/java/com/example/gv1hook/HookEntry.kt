@@ -19,7 +19,7 @@ import java.util.WeakHashMap
 class HookEntry : IXposedHookLoadPackage {
 
     companion object {
-        private const val TARGET_PKG = "com.logistics.rider.glovo"
+        private const val TARGET_PKG = "dev.jing.glovohook"
         private const val TAG = "[GV1Hook]"
 
         private val hookedLoaders: MutableSet<ClassLoader> =
