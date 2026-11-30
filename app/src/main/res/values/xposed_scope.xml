@@ -2,5 +2,6 @@
 <resources>
     <string-array name="xposed_scope">
         <item>dev.jing.glovohook</item>
+        <item>com.logistics.rider.glovo</item>
     </string-array>
 </resources>

@@ -20,7 +20,10 @@ import java.util.WeakHashMap
 class HookEntry : IXposedHookLoadPackage {
 
     companion object {
-        private const val TARGET_PKG = "dev.jing.glovohook"
+        private val TARGET_PKGS = setOf(
+            "dev.jing.glovohook",
+            "com.logistics.rider.glovo"
+        )
         private const val TAG = "[GV1Hook]"
 
         private val hookedLoaders: MutableSet<ClassLoader> =
@@ -48,9 +51,9 @@ class HookEntry : IXposedHookLoadPackage {
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-        if (lpparam.packageName != TARGET_PKG) return
+        if (lpparam.packageName !in TARGET_PKGS) return
 
-        log("Hooking $TARGET_PKG (process=${lpparam.processName})")
+        log("Hooking ${lpparam.packageName} (process=${lpparam.processName})")
 
         lpparam.classLoader?.let { inspectChain(it, "lpparam.classLoader") }
         Thread.currentThread().contextClassLoader?.let { inspectChain(it, "Thread.contextClassLoader") }
@@ -131,11 +134,7 @@ class HookEntry : IXposedHookLoadPackage {
     }
 
     private fun hookNativeMethods(cl: ClassLoader) {
-        val nativeCls = findNativeClass(cl)
-        if (nativeCls == null) {
-            log("Native class not found in ${cl.javaClass.name} @${System.identityHashCode(cl)}")
-            return
-        }
+        val nativeCls = findNativeClass(cl) ?: return
 
         XposedBridge.hookAllMethods(nativeCls, "c", object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
@@ -153,11 +152,7 @@ class HookEntry : IXposedHookLoadPackage {
     }
 
     private fun hookLicenseCheckers(cl: ClassLoader) {
-        val qiCls = safeFindClass("QI", cl)
-        if (qiCls == null) {
-            log("QI class not found in ${cl.javaClass.name} @${System.identityHashCode(cl)}")
-            return
-        }
+        val qiCls = safeFindClass("QI", cl) ?: return
 
         XposedBridge.hookAllMethods(qiCls, "D3", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
