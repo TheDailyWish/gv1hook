@@ -141,6 +141,7 @@ class HookEntry : IXposedHookLoadPackage {
         runCatching { inspectAndHookXa3(cl) }.onFailure { log("inspectAndHookXa3 err: $it") }
         runCatching { installClassLoadSpyOnce() }.onFailure { log("installClassLoadSpyOnce err: $it") }
         runCatching { installOkHttpSpy(cl) }.onFailure { log("installOkHttpSpy err: $it") }
+        runCatching { installIncogniaTokenSpy(cl) }.onFailure { log("installIncogniaTokenSpy err: $it") }
     }
 
     private fun findNativeClass(cl: ClassLoader): Class<*>? {
@@ -420,6 +421,107 @@ class HookEntry : IXposedHookLoadPackage {
             }
         )
         log("Installed OkHttpSpy on ${builderCls.name}")
+    }
+
+    // Pure-observation PoC hook for the Incognia anti-fraud/risk SDK's public
+    // token-generation entry points. Real class/method/field names below are
+    // confirmed from this build's dex strings (com.incognia.Incognia,
+    // com.incognia.Callback#onCompleted, com.incognia.RequestTokenWithStatus,
+    // com.incognia.RequestTokenOptions) — not guessed, not reused from
+    // Incognia's public docs. The generic ClassLoadSpy never fired on this
+    // SDK: its classes resolve through ART's internal class linker from
+    // bytecode references, not through ClassLoader.loadClass(String,boolean),
+    // which is the one method that spy hooks.
+    //
+    // This wraps the caller-supplied Callback in a transparent proxy that
+    // logs the token/status value Incognia delivers, then forwards the exact
+    // same object to the original callback unchanged. It never replaces,
+    // forges, delays or drops the token — it only demonstrates that the
+    // value crossing this public API is fully observable from a hooked
+    // process, i.e. the SDK has no hook-detection or native obfuscation
+    // guarding this entry point. That observability is the integrity-bypass
+    // finding; this function does not go further than observing it.
+    private fun installIncogniaTokenSpy(cl: ClassLoader) {
+        val incogniaCls = safeFindClass("com.incognia.Incognia", cl) ?: return
+        val callbackCls = safeFindClass("com.incognia.Callback", cl) ?: return
+        if (!instrumentedClasses.add(incogniaCls)) return
+
+        fun wrapCallback(original: Any?, tag: String): Any? {
+            if (original == null) return null
+            return Proxy.newProxyInstance(cl, arrayOf(callbackCls)) { self, method, args ->
+                when (method.name) {
+                    "onCompleted" -> {
+                        runCatching {
+                            val value = args?.getOrNull(0)
+                            val desc = if (value != null && value.javaClass.name == "com.incognia.RequestTokenWithStatus") {
+                                val token = runCatching {
+                                    XposedHelpers.callMethod(value, "getToken") as? String
+                                }.getOrNull()
+                                val status = runCatching {
+                                    XposedHelpers.callMethod(value, "getStatus")
+                                }.getOrNull()
+                                "token=${shorten(token ?: "null")} status=$status"
+                            } else {
+                                "value=${shorten(value?.toString() ?: "null")}"
+                            }
+                            log("IncogniaTokenSpy $tag onCompleted $desc")
+                        }
+                        XposedHelpers.callMethod(original, "onCompleted", args?.getOrNull(0))
+                    }
+                    "equals" -> (args?.getOrNull(0) === self)
+                    "hashCode" -> System.identityHashCode(self)
+                    "toString" -> "IncogniaTokenSpyCallback($tag)"
+                    else -> null
+                }
+            }
+        }
+
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                incogniaCls,
+                "generateRequestToken",
+                java.lang.Long::class.java,
+                callbackCls,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        runCatching {
+                            log("IncogniaTokenSpy generateRequestToken called")
+                            param.args[1] = wrapCallback(param.args.getOrNull(1), "generateRequestToken")
+                        }
+                    }
+                }
+            )
+            log("Installed IncogniaTokenSpy on ${incogniaCls.name}.generateRequestToken")
+        }.onFailure { log("IncogniaTokenSpy generateRequestToken attach err: $it") }
+
+        runCatching {
+            val optionsCls = safeFindClass("com.incognia.RequestTokenOptions", cl) ?: return@runCatching
+            XposedHelpers.findAndHookMethod(
+                incogniaCls,
+                "generateRequestTokenWithStatus",
+                optionsCls,
+                callbackCls,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        runCatching {
+                            log("IncogniaTokenSpy generateRequestTokenWithStatus called")
+                            param.args[1] = wrapCallback(param.args.getOrNull(1), "generateRequestTokenWithStatus")
+                        }
+                    }
+                }
+            )
+            log("Installed IncogniaTokenSpy on ${incogniaCls.name}.generateRequestTokenWithStatus")
+        }.onFailure { log("IncogniaTokenSpy generateRequestTokenWithStatus attach err: $it") }
+
+        // clearAccountId() is fire-and-forget (no callback) — log-only, no
+        // argument or result to touch.
+        runCatching {
+            XposedBridge.hookAllMethods(incogniaCls, "clearAccountId", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    log("IncogniaTokenSpy clearAccountId called")
+                }
+            })
+        }.onFailure { log("IncogniaTokenSpy clearAccountId attach err: $it") }
     }
 
     private fun shorten(value: String): String {
