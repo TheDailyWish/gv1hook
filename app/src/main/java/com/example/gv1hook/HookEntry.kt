@@ -1,4 +1,4 @@
-﻿package com.example.gv1hook
+package com.example.gv1hook
 
 import android.app.Application
 import android.content.Context
@@ -27,11 +27,6 @@ class HookEntry : IXposedHookLoadPackage {
         )
         private const val TAG = "[GV1Hook]"
 
-        // Verification log stages: every discovery/observation log line in
-        // the ClassLoader- and observation-layer code carries one of these,
-        // so a logcat grep by stage shows exactly what was found and what
-        // fell back. Not used inside the license-check functions below,
-        // which keep their original, untagged log format unchanged.
         private const val STAGE_LOADER = "LOADER"
         private const val STAGE_NET = "NET"
         private const val STAGE_SDK = "SDK"
@@ -45,11 +40,6 @@ class HookEntry : IXposedHookLoadPackage {
             "Native"
         )
 
-        // Vendor package prefix for the Incognia fraud/risk SDK. This is the
-        // publicly documented package name from Incognia's own Android SDK
-        // (com.incognia:*) — not an offset or a value read from this app's
-        // dump. tier: derived-from-public-SDK-naming, unconfirmed in this
-        // specific build until ClassLoadSpy actually reports a hit.
         private const val SPY_SUBSTRING = "incognia"
 
         private val spiedClassNames: MutableSet<String> =
@@ -62,6 +52,9 @@ class HookEntry : IXposedHookLoadPackage {
 
         @Volatile
         private var classLoadSpyInstalled = false
+
+        @Volatile
+        private var appContext: Context? = null
 
         private val PERPETUAL_TOKEN: String by lazy {
             val buf = ByteBuffer.allocate(19).order(ByteOrder.BIG_ENDIAN)
@@ -78,15 +71,6 @@ class HookEntry : IXposedHookLoadPackage {
             "GV1.$b64.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         }
 
-        // Thread-safe "first caller wins" check for the WeakHashMap-backed
-        // dedupe sets above. Collections.newSetFromMap(WeakHashMap()) is NOT
-        // internally synchronized, and ClassLoader creation / class loading
-        // can fire concurrently from several app threads — a bare `.add()`
-        // race on these sets could corrupt the backing WeakHashMap or drop
-        // an entry, causing a hook to be installed twice (or, rarely, an
-        // exception). Every call site that gates "install this only once
-        // per ClassLoader/Class" goes through this helper instead of a raw
-        // `.add()`.
         private fun <T> markOnce(set: MutableSet<T>, item: T): Boolean =
             synchronized(set) { set.add(item) }
     }
@@ -129,6 +113,7 @@ class HookEntry : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         runCatching {
                             val ctx = param.args.firstOrNull() as? Context ?: return
+                            appContext = ctx.applicationContext ?: ctx
                             log(STAGE_LOADER, "Application.attach fired for ctx=${ctx.javaClass.name} pkg=${ctx.packageName}")
                             ensureTokenInPrefs(ctx)
                             runCatching { ctx.classLoader }
@@ -186,11 +171,12 @@ class HookEntry : IXposedHookLoadPackage {
         runCatching { installIncogniaTokenSpy(cl) }.onFailure { log(STAGE_FALLBACK, "installIncogniaTokenSpy err: $it") }
     }
 
-    private fun findNativeClass(lpparam: XC_LoadPackage.LoadPackageParam): Class<*>? =
-    NativeResolver.resolve(lpparam.classLoader, appContext) { cls ->
-        // сюда приходит реальный класс Gi4 — вешаем лицензионный патч сразу
-        hookLicenseCheckers(cls)
-    }
+    private fun findNativeClass(cl: ClassLoader): Class<*>? =
+        NativeResolver.resolve(cl, appContext) { cls ->
+            if (markOnce(instrumentedClasses, cls)) {
+                hookLicenseCheckers(cls.classLoader ?: cl)
+            }
+        }
 
     private fun hookNativeMethods(cl: ClassLoader) {
         val nativeCls = findNativeClass(cl) ?: return
@@ -348,13 +334,6 @@ class HookEntry : IXposedHookLoadPackage {
         }
     }
 
-    // Catches every class the app's loader resolves and, on a name hit for
-    // SPY_SUBSTRING, wires a generic before/after logger onto every method
-    // and constructor of that class. Pure instrumentation — nothing here
-    // changes a return value. This is how we get the *real* Incognia class
-    // and method names out of this build instead of guessing them: the
-    // current repo has zero prior Incognia-specific code, so there is no
-    // confirmed offset or signature to hook yet, only this discovery path.
     private fun installClassLoadSpyOnce() {
         synchronized(classLoadSpyLock) {
             if (classLoadSpyInstalled) return
@@ -424,12 +403,6 @@ class HookEntry : IXposedHookLoadPackage {
         }
     }
 
-    // Wires a logging-only OkHttp network interceptor into every
-    // OkHttpClient.Builder.build() call so we can see, on the wire, which
-    // request draws the 403 you're hitting on profile entry (method, full
-    // URL, response code) without needing the app's own TLS material.
-    // okhttp3.OkHttpClient.Builder and addNetworkInterceptor are public,
-    // stable OkHttp API since 3.x — no reverse-engineered offset involved.
     private fun installOkHttpSpy(cl: ClassLoader) {
         val builderCls = safeFindClass("okhttp3.OkHttpClient\$Builder", cl) ?: return
         val interceptorCls = safeFindClass("okhttp3.Interceptor", cl) ?: return
@@ -447,11 +420,6 @@ class HookEntry : IXposedHookLoadPackage {
                                 "intercept" -> {
                                     val chain = args?.getOrNull(0)
                                         ?: error("OkHttpSpy: intercept() called with no Chain argument")
-                                    // request()/proceed() are the real interceptor
-                                    // contract and must always run — only the
-                                    // descriptive logging around them is optional,
-                                    // so a reflection quirk there can never break a
-                                    // real network call.
                                     val request = XposedHelpers.callMethod(chain, "request")
 
                                     runCatching {
@@ -487,24 +455,6 @@ class HookEntry : IXposedHookLoadPackage {
         log(STAGE_NET, "Installed OkHttpSpy on ${builderCls.name}")
     }
 
-    // Pure-observation PoC hook for the Incognia anti-fraud/risk SDK's public
-    // token-generation entry points. Real class/method/field names below are
-    // confirmed from this build's dex strings (com.incognia.Incognia,
-    // com.incognia.Callback#onCompleted, com.incognia.RequestTokenWithStatus,
-    // com.incognia.RequestTokenOptions) — not guessed, not reused from
-    // Incognia's public docs. The generic ClassLoadSpy never fired on this
-    // SDK: its classes resolve through ART's internal class linker from
-    // bytecode references, not through ClassLoader.loadClass(String,boolean),
-    // which is the one method that spy hooks.
-    //
-    // This wraps the caller-supplied Callback in a transparent proxy that
-    // logs the token/status value Incognia delivers, then forwards the exact
-    // same object to the original callback unchanged. It never replaces,
-    // forges, delays or drops the token — it only demonstrates that the
-    // value crossing this public API is fully observable from a hooked
-    // process, i.e. the SDK has no hook-detection or native obfuscation
-    // guarding this entry point. That observability is the integrity-bypass
-    // finding; this function does not go further than observing it.
     private fun installIncogniaTokenSpy(cl: ClassLoader) {
         val incogniaCls = safeFindClass("com.incognia.Incognia", cl) ?: return
         val callbackCls = safeFindClass("com.incognia.Callback", cl) ?: return
@@ -531,10 +481,6 @@ class HookEntry : IXposedHookLoadPackage {
                             log(STAGE_SDK, "IncogniaTokenSpy $tag onCompleted $desc")
                         }.onFailure { log(STAGE_FALLBACK, "IncogniaTokenSpy $tag onCompleted log err: $it") }
 
-                        // Delivery to the real caller-supplied callback must never
-                        // be skipped because our own logging above failed. If
-                        // delivery itself throws, surface that clearly before
-                        // letting it propagate (never swallow it silently).
                         runCatching {
                             XposedHelpers.callMethod(original, "onCompleted", value)
                         }.onFailure {
@@ -590,8 +536,6 @@ class HookEntry : IXposedHookLoadPackage {
             log(STAGE_SDK, "Installed IncogniaTokenSpy on ${incogniaCls.name}.generateRequestTokenWithStatus")
         }.onFailure { log(STAGE_FALLBACK, "IncogniaTokenSpy generateRequestTokenWithStatus attach err: $it") }
 
-        // clearAccountId() is fire-and-forget (no callback) — log-only, no
-        // argument or result to touch.
         runCatching {
             XposedBridge.hookAllMethods(incogniaCls, "clearAccountId", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
