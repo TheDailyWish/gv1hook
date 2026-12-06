@@ -186,15 +186,10 @@ class HookEntry : IXposedHookLoadPackage {
         runCatching { installIncogniaTokenSpy(cl) }.onFailure { log(STAGE_FALLBACK, "installIncogniaTokenSpy err: $it") }
     }
 
-    private fun findNativeClass(cl: ClassLoader): Class<*>? {
-        for (name in NATIVE_CANDIDATES) {
-            val found = safeFindClass(name, cl)
-            if (found != null) {
-                log("Resolved Native class as '${found.name}'")
-                return found
-            }
-        }
-        return null
+    private fun findNativeClass(lpparam: XC_LoadPackage.LoadPackageParam): Class<*>? =
+    NativeResolver.resolve(lpparam.classLoader, appContext) { cls ->
+        // сюда приходит реальный класс Gi4 — вешаем лицензионный патч сразу
+        hookLicenseCheckers(cls)
     }
 
     private fun hookNativeMethods(cl: ClassLoader) {
