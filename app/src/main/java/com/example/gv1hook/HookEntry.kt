@@ -27,6 +27,16 @@ class HookEntry : IXposedHookLoadPackage {
         )
         private const val TAG = "[GV1Hook]"
 
+        // Verification log stages: every discovery/observation log line in
+        // the ClassLoader- and observation-layer code carries one of these,
+        // so a logcat grep by stage shows exactly what was found and what
+        // fell back. Not used inside the license-check functions below,
+        // which keep their original, untagged log format unchanged.
+        private const val STAGE_LOADER = "LOADER"
+        private const val STAGE_NET = "NET"
+        private const val STAGE_SDK = "SDK"
+        private const val STAGE_FALLBACK = "FALLBACK"
+
         private val hookedLoaders: MutableSet<ClassLoader> =
             Collections.newSetFromMap(WeakHashMap())
 
@@ -67,15 +77,34 @@ class HookEntry : IXposedHookLoadPackage {
             )
             "GV1.$b64.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         }
+
+        // Thread-safe "first caller wins" check for the WeakHashMap-backed
+        // dedupe sets above. Collections.newSetFromMap(WeakHashMap()) is NOT
+        // internally synchronized, and ClassLoader creation / class loading
+        // can fire concurrently from several app threads — a bare `.add()`
+        // race on these sets could corrupt the backing WeakHashMap or drop
+        // an entry, causing a hook to be installed twice (or, rarely, an
+        // exception). Every call site that gates "install this only once
+        // per ClassLoader/Class" goes through this helper instead of a raw
+        // `.add()`.
+        private fun <T> markOnce(set: MutableSet<T>, item: T): Boolean =
+            synchronized(set) { set.add(item) }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName !in TARGET_PKGS) return
 
-        log("Hooking ${lpparam.packageName} (process=${lpparam.processName})")
+        log(STAGE_LOADER, "Hooking ${lpparam.packageName} (process=${lpparam.processName})")
 
-        lpparam.classLoader?.let { inspectChain(it, "lpparam.classLoader") }
-        Thread.currentThread().contextClassLoader?.let { inspectChain(it, "Thread.contextClassLoader") }
+        runCatching { lpparam.classLoader }
+            .onFailure { log(STAGE_FALLBACK, "lpparam.classLoader access failed: $it") }
+            .getOrNull()
+            ?.let { inspectChain(it, "lpparam.classLoader") }
+
+        runCatching { Thread.currentThread().contextClassLoader }
+            .onFailure { log(STAGE_FALLBACK, "Thread.contextClassLoader access failed: $it") }
+            .getOrNull()
+            ?.let { inspectChain(it, "Thread.contextClassLoader") }
 
         runCatching {
             XposedBridge.hookAllConstructors(
@@ -85,11 +114,11 @@ class HookEntry : IXposedHookLoadPackage {
                         runCatching {
                             val created = param.thisObject as? ClassLoader ?: return
                             inspectChain(created, "new BaseDexClassLoader")
-                        }
+                        }.onFailure { log(STAGE_FALLBACK, "new BaseDexClassLoader inspect err: $it") }
                     }
                 }
             )
-        }.onFailure { log("BaseDexClassLoader ctor hook err: $it") }
+        }.onFailure { log(STAGE_LOADER, "BaseDexClassLoader ctor hook err: $it") }
 
         runCatching {
             XposedHelpers.findAndHookMethod(
@@ -100,25 +129,37 @@ class HookEntry : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         runCatching {
                             val ctx = param.args.firstOrNull() as? Context ?: return
-                            log("Application.attach fired for ctx=${ctx.javaClass.name} pkg=${ctx.packageName}")
+                            log(STAGE_LOADER, "Application.attach fired for ctx=${ctx.javaClass.name} pkg=${ctx.packageName}")
                             ensureTokenInPrefs(ctx)
-                            ctx.classLoader?.let { inspectChain(it, "Application.attach.classLoader") }
-                            Thread.currentThread().contextClassLoader?.let {
-                                inspectChain(it, "Application.attach.threadCL")
-                            }
-                        }
+                            runCatching { ctx.classLoader }
+                                .onFailure { log(STAGE_FALLBACK, "Application.attach.classLoader access failed: $it") }
+                                .getOrNull()
+                                ?.let { inspectChain(it, "Application.attach.classLoader") }
+                            runCatching { Thread.currentThread().contextClassLoader }
+                                .onFailure { log(STAGE_FALLBACK, "Application.attach.threadCL access failed: $it") }
+                                .getOrNull()
+                                ?.let { inspectChain(it, "Application.attach.threadCL") }
+                        }.onFailure { log(STAGE_FALLBACK, "Application.attach handling err: $it") }
                     }
                 }
             )
-        }.onFailure { log("Application.attach hook err: $it") }
+        }.onFailure { log(STAGE_LOADER, "Application.attach hook err: $it") }
     }
 
     private fun inspectChain(startCl: ClassLoader, source: String) {
+        val seenThisChain = HashSet<ClassLoader>()
         var cur: ClassLoader? = startCl
         var depth = 0
         while (cur != null && depth < 6) {
-            tryHookClassLoader(cur, "$source[depth=$depth]")
-            cur = cur.parent
+            val loader = cur
+            if (!seenThisChain.add(loader)) {
+                log(STAGE_LOADER, "inspectChain($source): cycle detected at depth=$depth, stopping")
+                break
+            }
+            tryHookClassLoader(loader, "$source[depth=$depth]")
+            cur = runCatching { loader.parent }
+                .onFailure { log(STAGE_FALLBACK, "inspectChain($source): .parent access failed at depth=$depth: $it") }
+                .getOrNull()
             depth++
         }
     }
@@ -130,18 +171,19 @@ class HookEntry : IXposedHookLoadPackage {
     }
 
     private fun tryHookClassLoader(cl: ClassLoader, source: String) {
-        synchronized(hookedLoaders) {
-            if (!hookedLoaders.add(cl)) return
-        }
-        log("Inspecting ClassLoader ($source): ${cl.javaClass.name} @${System.identityHashCode(cl)}")
+        if (!markOnce(hookedLoaders, cl)) return
 
-        runCatching { hookNativeMethods(cl) }.onFailure { log("hookNativeMethods err: $it") }
-        runCatching { hookLicenseCheckers(cl) }.onFailure { log("hookLicenseCheckers err: $it") }
-        runCatching { hookPrefsAndBoundId(cl) }.onFailure { log("hookPrefsAndBoundId err: $it") }
-        runCatching { inspectAndHookXa3(cl) }.onFailure { log("inspectAndHookXa3 err: $it") }
-        runCatching { installClassLoadSpyOnce() }.onFailure { log("installClassLoadSpyOnce err: $it") }
-        runCatching { installOkHttpSpy(cl) }.onFailure { log("installOkHttpSpy err: $it") }
-        runCatching { installIncogniaTokenSpy(cl) }.onFailure { log("installIncogniaTokenSpy err: $it") }
+        runCatching {
+            log(STAGE_LOADER, "Inspecting ClassLoader ($source): ${cl.javaClass.name} @${System.identityHashCode(cl)}")
+        }.onFailure { Log.i(TAG, "ClassLoader identification logging failed: $it") }
+
+        runCatching { hookNativeMethods(cl) }.onFailure { log(STAGE_FALLBACK, "hookNativeMethods err: $it") }
+        runCatching { hookLicenseCheckers(cl) }.onFailure { log(STAGE_FALLBACK, "hookLicenseCheckers err: $it") }
+        runCatching { hookPrefsAndBoundId(cl) }.onFailure { log(STAGE_FALLBACK, "hookPrefsAndBoundId err: $it") }
+        runCatching { inspectAndHookXa3(cl) }.onFailure { log(STAGE_FALLBACK, "inspectAndHookXa3 err: $it") }
+        runCatching { installClassLoadSpyOnce() }.onFailure { log(STAGE_FALLBACK, "installClassLoadSpyOnce err: $it") }
+        runCatching { installOkHttpSpy(cl) }.onFailure { log(STAGE_FALLBACK, "installOkHttpSpy err: $it") }
+        runCatching { installIncogniaTokenSpy(cl) }.onFailure { log(STAGE_FALLBACK, "installIncogniaTokenSpy err: $it") }
     }
 
     private fun findNativeClass(cl: ClassLoader): Class<*>? {
@@ -323,37 +365,45 @@ class HookEntry : IXposedHookLoadPackage {
             if (classLoadSpyInstalled) return
             classLoadSpyInstalled = true
         }
-        XposedHelpers.findAndHookMethod(
-            ClassLoader::class.java,
-            "loadClass",
-            String::class.java,
-            Boolean::class.javaPrimitiveType,
-            object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    runCatching {
-                        val className = param.args.getOrNull(0) as? String ?: return
-                        if (!className.contains(SPY_SUBSTRING, ignoreCase = true)) return
-                        if (!spiedClassNames.add(className)) return
-                        val loaded = param.result as? Class<*> ?: return
-                        log("ClassLoadSpy hit: $className")
-                        hookAllMethodsGeneric(loaded, "classload:$className")
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                ClassLoader::class.java,
+                "loadClass",
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        runCatching {
+                            val className = param.args.getOrNull(0) as? String ?: return
+                            if (!className.contains(SPY_SUBSTRING, ignoreCase = true)) return
+                            if (!markOnce(spiedClassNames, className)) return
+                            val loaded = param.result as? Class<*> ?: return
+                            log(STAGE_SDK, "ClassLoadSpy hit: $className")
+                            hookAllMethodsGeneric(loaded, "classload:$className")
+                        }.onFailure { log(STAGE_FALLBACK, "ClassLoadSpy afterHook err: $it") }
                     }
                 }
-            }
-        )
-        log("Installed ClassLoadSpy for substring '$SPY_SUBSTRING'")
+            )
+            log(STAGE_SDK, "Installed ClassLoadSpy for substring '$SPY_SUBSTRING'")
+        }.onFailure { log(STAGE_FALLBACK, "installClassLoadSpyOnce attach err: $it") }
     }
 
     private fun hookAllMethodsGeneric(cls: Class<*>, source: String) {
-        if (!instrumentedClasses.add(cls)) return
-        log("GenericHook attaching to ${cls.name} (source=$source)")
+        if (!markOnce(instrumentedClasses, cls)) return
+
+        val members = runCatching {
+            Pair(cls.declaredMethods.toList(), cls.declaredConstructors.toList())
+        }.onFailure { log(STAGE_FALLBACK, "GenericHook ${cls.name} reflection enumeration failed: $it") }
+            .getOrNull() ?: return
+
+        log(STAGE_SDK, "GenericHook attaching to ${cls.name} (source=$source)")
 
         val hook = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 runCatching {
                     val argsDesc = param.args?.joinToString { shorten(it?.toString() ?: "null") } ?: ""
-                    log("${cls.simpleName}.${param.method.name} before args=[$argsDesc]")
-                }
+                    log(STAGE_SDK, "${cls.simpleName}.${param.method.name} before args=[$argsDesc]")
+                }.onFailure { log(STAGE_FALLBACK, "GenericHook before-log err on ${cls.name}: $it") }
             }
 
             override fun afterHookedMethod(param: MethodHookParam) {
@@ -363,19 +413,19 @@ class HookEntry : IXposedHookLoadPackage {
                     } else {
                         shorten(param.result?.toString() ?: "null")
                     }
-                    log("${cls.simpleName}.${param.method.name} after -> $res")
-                }
+                    log(STAGE_SDK, "${cls.simpleName}.${param.method.name} after -> $res")
+                }.onFailure { log(STAGE_FALLBACK, "GenericHook after-log err on ${cls.name}: $it") }
             }
         }
 
-        cls.declaredMethods.forEach { m ->
+        members.first.forEach { m ->
             if (Modifier.isAbstract(m.modifiers)) return@forEach
             runCatching { XposedBridge.hookMethod(m, hook) }
-                .onFailure { log("GenericHook ${cls.name}.${m.name} attach err: $it") }
+                .onFailure { log(STAGE_FALLBACK, "GenericHook ${cls.name}.${m.name} attach err: $it") }
         }
-        cls.declaredConstructors.forEach { c ->
+        members.second.forEach { c ->
             runCatching { XposedBridge.hookMethod(c, hook) }
-                .onFailure { log("GenericHook ${cls.name}.<init> attach err: $it") }
+                .onFailure { log(STAGE_FALLBACK, "GenericHook ${cls.name}.<init> attach err: $it") }
         }
     }
 
@@ -388,7 +438,7 @@ class HookEntry : IXposedHookLoadPackage {
     private fun installOkHttpSpy(cl: ClassLoader) {
         val builderCls = safeFindClass("okhttp3.OkHttpClient\$Builder", cl) ?: return
         val interceptorCls = safeFindClass("okhttp3.Interceptor", cl) ?: return
-        if (!instrumentedClasses.add(builderCls)) return
+        if (!markOnce(instrumentedClasses, builderCls)) return
 
         XposedHelpers.findAndHookMethod(
             builderCls,
@@ -400,27 +450,46 @@ class HookEntry : IXposedHookLoadPackage {
                         val proxy = Proxy.newProxyInstance(cl, arrayOf(interceptorCls)) { self, method, args ->
                             when (method.name) {
                                 "intercept" -> {
-                                    val chain = args[0]
+                                    val chain = args?.getOrNull(0)
+                                        ?: error("OkHttpSpy: intercept() called with no Chain argument")
+                                    // request()/proceed() are the real interceptor
+                                    // contract and must always run — only the
+                                    // descriptive logging around them is optional,
+                                    // so a reflection quirk there can never break a
+                                    // real network call.
                                     val request = XposedHelpers.callMethod(chain, "request")
-                                    val url = XposedHelpers.callMethod(request, "url")
-                                    val httpMethod = XposedHelpers.callMethod(request, "method")
+
+                                    runCatching {
+                                        val url = XposedHelpers.callMethod(request, "url")
+                                        val httpMethod = XposedHelpers.callMethod(request, "method")
+                                        log(STAGE_NET, "OkHttpSpy request $httpMethod $url")
+                                    }.onFailure { log(STAGE_FALLBACK, "OkHttpSpy request-log err: $it") }
+
                                     val response = XposedHelpers.callMethod(chain, "proceed", request)
-                                    val code = runCatching { XposedHelpers.callMethod(response, "code") }.getOrNull()
-                                    log("OkHttpSpy $httpMethod $url -> $code")
+
+                                    runCatching {
+                                        val code = XposedHelpers.callMethod(response, "code")
+                                        log(STAGE_NET, "OkHttpSpy response -> $code")
+                                    }.onFailure { log(STAGE_FALLBACK, "OkHttpSpy response-log err: $it") }
+
                                     response
                                 }
                                 "equals" -> (args?.getOrNull(0) === self)
                                 "hashCode" -> System.identityHashCode(self)
                                 "toString" -> "OkHttpSpyInterceptor"
-                                else -> null
+                                else -> {
+                                    log(STAGE_FALLBACK, "OkHttpSpy proxy: unhandled Interceptor method '${method.name}', returning null")
+                                    null
+                                }
                             }
                         }
                         XposedHelpers.callMethod(builder, "addNetworkInterceptor", proxy)
-                    }.onFailure { log("OkHttpSpy attach err: $it") }
+                        log(STAGE_NET, "Installed OkHttpSpy interceptor on builder @${System.identityHashCode(builder)}")
+                    }.onFailure { log(STAGE_FALLBACK, "OkHttpSpy attach err: $it") }
                 }
             }
         )
-        log("Installed OkHttpSpy on ${builderCls.name}")
+        log(STAGE_NET, "Installed OkHttpSpy on ${builderCls.name}")
     }
 
     // Pure-observation PoC hook for the Incognia anti-fraud/risk SDK's public
@@ -444,15 +513,15 @@ class HookEntry : IXposedHookLoadPackage {
     private fun installIncogniaTokenSpy(cl: ClassLoader) {
         val incogniaCls = safeFindClass("com.incognia.Incognia", cl) ?: return
         val callbackCls = safeFindClass("com.incognia.Callback", cl) ?: return
-        if (!instrumentedClasses.add(incogniaCls)) return
+        if (!markOnce(instrumentedClasses, incogniaCls)) return
 
         fun wrapCallback(original: Any?, tag: String): Any? {
             if (original == null) return null
             return Proxy.newProxyInstance(cl, arrayOf(callbackCls)) { self, method, args ->
                 when (method.name) {
                     "onCompleted" -> {
+                        val value = args?.getOrNull(0)
                         runCatching {
-                            val value = args?.getOrNull(0)
                             val desc = if (value != null && value.javaClass.name == "com.incognia.RequestTokenWithStatus") {
                                 val token = runCatching {
                                     XposedHelpers.callMethod(value, "getToken") as? String
@@ -464,14 +533,27 @@ class HookEntry : IXposedHookLoadPackage {
                             } else {
                                 "value=${shorten(value?.toString() ?: "null")}"
                             }
-                            log("IncogniaTokenSpy $tag onCompleted $desc")
+                            log(STAGE_SDK, "IncogniaTokenSpy $tag onCompleted $desc")
+                        }.onFailure { log(STAGE_FALLBACK, "IncogniaTokenSpy $tag onCompleted log err: $it") }
+
+                        // Delivery to the real caller-supplied callback must never
+                        // be skipped because our own logging above failed. If
+                        // delivery itself throws, surface that clearly before
+                        // letting it propagate (never swallow it silently).
+                        runCatching {
+                            XposedHelpers.callMethod(original, "onCompleted", value)
+                        }.onFailure {
+                            log(STAGE_FALLBACK, "IncogniaTokenSpy $tag onCompleted delivery to original callback failed: $it")
+                            throw it
                         }
-                        XposedHelpers.callMethod(original, "onCompleted", args?.getOrNull(0))
                     }
                     "equals" -> (args?.getOrNull(0) === self)
                     "hashCode" -> System.identityHashCode(self)
                     "toString" -> "IncogniaTokenSpyCallback($tag)"
-                    else -> null
+                    else -> {
+                        log(STAGE_FALLBACK, "IncogniaTokenSpy proxy: unhandled Callback method '${method.name}', returning null")
+                        null
+                    }
                 }
             }
         }
@@ -485,14 +567,14 @@ class HookEntry : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         runCatching {
-                            log("IncogniaTokenSpy generateRequestToken called")
+                            log(STAGE_SDK, "IncogniaTokenSpy generateRequestToken called")
                             param.args[1] = wrapCallback(param.args.getOrNull(1), "generateRequestToken")
-                        }
+                        }.onFailure { log(STAGE_FALLBACK, "IncogniaTokenSpy generateRequestToken before-hook err: $it") }
                     }
                 }
             )
-            log("Installed IncogniaTokenSpy on ${incogniaCls.name}.generateRequestToken")
-        }.onFailure { log("IncogniaTokenSpy generateRequestToken attach err: $it") }
+            log(STAGE_SDK, "Installed IncogniaTokenSpy on ${incogniaCls.name}.generateRequestToken")
+        }.onFailure { log(STAGE_FALLBACK, "IncogniaTokenSpy generateRequestToken attach err: $it") }
 
         runCatching {
             val optionsCls = safeFindClass("com.incognia.RequestTokenOptions", cl) ?: return@runCatching
@@ -504,28 +586,32 @@ class HookEntry : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         runCatching {
-                            log("IncogniaTokenSpy generateRequestTokenWithStatus called")
+                            log(STAGE_SDK, "IncogniaTokenSpy generateRequestTokenWithStatus called")
                             param.args[1] = wrapCallback(param.args.getOrNull(1), "generateRequestTokenWithStatus")
-                        }
+                        }.onFailure { log(STAGE_FALLBACK, "IncogniaTokenSpy generateRequestTokenWithStatus before-hook err: $it") }
                     }
                 }
             )
-            log("Installed IncogniaTokenSpy on ${incogniaCls.name}.generateRequestTokenWithStatus")
-        }.onFailure { log("IncogniaTokenSpy generateRequestTokenWithStatus attach err: $it") }
+            log(STAGE_SDK, "Installed IncogniaTokenSpy on ${incogniaCls.name}.generateRequestTokenWithStatus")
+        }.onFailure { log(STAGE_FALLBACK, "IncogniaTokenSpy generateRequestTokenWithStatus attach err: $it") }
 
         // clearAccountId() is fire-and-forget (no callback) — log-only, no
         // argument or result to touch.
         runCatching {
             XposedBridge.hookAllMethods(incogniaCls, "clearAccountId", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    log("IncogniaTokenSpy clearAccountId called")
+                    log(STAGE_SDK, "IncogniaTokenSpy clearAccountId called")
                 }
             })
-        }.onFailure { log("IncogniaTokenSpy clearAccountId attach err: $it") }
+        }.onFailure { log(STAGE_FALLBACK, "IncogniaTokenSpy clearAccountId attach err: $it") }
     }
 
     private fun shorten(value: String): String {
         return if (value.length > 40) value.take(37) + "..." else value
+    }
+
+    private fun log(stage: String, msg: String) {
+        log("[$stage] $msg")
     }
 
     private fun log(msg: String) {
